@@ -3,7 +3,7 @@
   "name": "agy-codex-bridge",
   "displayName": "Codex Subagent",
   "version": "0.1.0",
-  "description": "Delegate explicitly requested subagent tasks to the local Codex CLI from Antigravity.",
+  "description": "Delegate tasks to the local Codex CLI from Antigravity.",
   "author": "AcceleratorPan",
   "repository": "https://github.com/AcceleratorPan/agy-codex-bridge",
   "logo": "assets/logo.svg",

@@ -1,16 +1,15 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { formatReport, runRequest } from '../lib/policy.mjs'
 
-test('directives select settings, strip the header and only resume a requested name', () => {
-  const named = runRequest({ prompt: '@codex model=gpt-x name=登录-Fix effort=high fast=on sandbox=read-only\nFix it' })
+test('session headers only resume a requested name', () => {
+  const named = runRequest({ prompt: '@codex name=登录-Fix\nFix it' })
   assert.equal(named.input, 'Fix it')
   assert.equal(named.name, 'agy-subagent-登录-fix')
   assert.equal(named.reuseName, true)
-  assert.equal(named.model, 'gpt-x')
-  assert.equal(named.effort, 'high')
-  assert.equal(named.serviceTier, 'priority')
-  assert.equal(named.sandbox, 'read-only')
   assert.equal(runRequest({ prompt: '@codex name=x new\nHi' }).reuseName, false)
   assert.equal(runRequest({ prompt: '@codex name=x\nHi', threadId: 't1' }).name, undefined)
   const plain = runRequest({ prompt: 'Explain @codex', description: 'Some task!' })
@@ -21,43 +20,38 @@ test('directives select settings, strip the header and only resume a requested n
   assert.equal(runRequest({ prompt: '@codex status', cwd: '/p' }).prefix, 'agy-subagent-')
 })
 
-test('explicit settings apply to new threads, directives win and status uses the same executable', () => {
-  const env = process.env
-  try {
-    process.env = {
-      ...env, AGY_CODEX_PATH: '/custom/codex', AGY_CODEX_MODEL: 'default-model',
-      AGY_CODEX_EFFORT: 'high', AGY_CODEX_FAST: 'on', AGY_CODEX_APPROVAL: 'auto-review',
-    }
-    const request = runRequest({ prompt: 'Check' })
-    assert.equal(request.codexPath, '/custom/codex')
-    assert.equal(runRequest({ prompt: '@codex status' }).codexPath, request.codexPath)
-    assert.equal(request.defaultModel, 'default-model')
-    assert.equal(request.defaultEffort, 'high')
-    assert.equal(request.serviceTier, 'priority')
-    assert.equal(request.approvalPolicy, 'on-request')
-    assert.equal(request.approvalsReviewer, 'auto_review')
-    const custom = runRequest({ prompt: '@codex model=other effort=low fast=off\nCheck' })
-    assert.equal(custom.model, 'other')
-    assert.equal(custom.effort, 'low')
-    assert.equal(custom.serviceTier, 'default')
-    const resumed = runRequest({ prompt: 'Next', threadId: 't1' })
-    assert.equal(resumed.defaultModel, undefined)
-    assert.equal(resumed.defaultEffort, undefined)
-  } finally {
-    process.env = env
+test('fixed model, effort and normal service on start, resume and status', () => {
+  for (const task of [{ prompt: '@codex model=other effort=low fast=on\nCheck' }, { threadId: 't' }, { prompt: '@codex status' }]) {
+    const req = runRequest(task)
+    assert.equal(req.model, 'gpt-6.3-astra')
+    assert.equal(req.effort, 'medium')
+    assert.equal(req.serviceTier, 'default')
   }
 })
 
-test('the directive cannot raise either sandbox ceiling', () => {
-  const saved = process.env.AGY_CODEX_SANDBOX
+test('agy permissions map to Codex on each request and cannot override read-only work', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-permissions-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const env = process.env
   try {
-    delete process.env.AGY_CODEX_SANDBOX
-    assert.equal(runRequest({ prompt: '@codex sandbox=danger-full-access\nx' }).sandbox, 'workspace-write')
-    process.env.AGY_CODEX_SANDBOX = 'read-only'
-    assert.equal(runRequest({ prompt: '@codex sandbox=workspace-write\nx' }).sandbox, 'read-only')
+    process.env = { ...env, PLUGIN_DATA: path.join(dir, 'plugin_data', 'agy-codex-bridge') }
+    const set = settings => fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify(settings))
+    set({ agentMode: 'accept-edits' })
+    assert.equal(runRequest({}).sandbox, 'workspace-write')
+    set({ agentMode: 'auto' })
+    assert.equal(runRequest({}).approvalsReviewer, 'auto_review')
+    const open = { toolPermission: 'always-proceed', allowNonWorkspaceAccess: true }
+    set(open)
+    assert.equal(runRequest({}).sandbox, 'danger-full-access')
+    assert.equal(runRequest({ description: '[read-only] Audit' }).sandbox, 'read-only')
+    set({ ...open, enableTerminalSandbox: true })
+    assert.equal(runRequest({}).sandbox, 'workspace-write')
+    set({ ...open, agentMode: 'plan' })
+    assert.equal(runRequest({ threadId: 't' }).sandbox, 'read-only')
+    set({ toolPermission: 'strict' })
+    assert.equal(runRequest({}).sandbox, 'read-only')
   } finally {
-    if (saved === undefined) delete process.env.AGY_CODEX_SANDBOX
-    else process.env.AGY_CODEX_SANDBOX = saved
+    process.env = env
   }
 })
 

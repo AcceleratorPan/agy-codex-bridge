@@ -1,11 +1,5 @@
 {
   "agy-codex-bridge": {
-    "PreToolUse": [
-      {
-        "matcher": "invoke_subagent",
-        "hooks": [{ "type": "command", "command": "node ./bin/hook.mjs" }]
-      }
-    ],
     "PostToolUse": [
       {
         "matcher": "invoke_subagent|send_message|manage_subagents",

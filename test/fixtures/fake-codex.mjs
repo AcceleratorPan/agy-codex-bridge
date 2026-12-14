@@ -258,6 +258,18 @@ function startTurn(params) {
       notify('error', { threadId, turnId, willRetry: true, error: { message: 'Connection reset' } })
       turn.finishSlow = () => finishTurn('reconnected', 'echo reconnected', 'reconnected\n', 0, 'completed', 1)
     }, 20)
+  } else if (text === 'TRAJECTORY') {
+    setImmediate(() => {
+      const complete = item => notify('item/completed', { threadId, item })
+      complete({ type: 'agentMessage', phase: 'commentary', text: 'Checking' })
+      complete({ type: 'mcpToolCall', server: 'demo', tool: 'lookup', status: 'completed' })
+      notify('turn/plan/updated', { threadId, plan: [{ step: 'Review', status: 'inProgress' }] })
+      complete({ type: 'agentMessage', phase: 'commentary', text: '正文'.repeat(600) })
+      complete({ type: 'commandExecution', id: 'failed', command: 'false', aggregatedOutput: 'failure', status: 'failed', exitCode: 1 })
+      complete({ type: 'agentMessage', phase: 'final_answer', text: 'Done' })
+      notify('turn/completed', { threadId, turn: { id: turnId, status: 'completed' } })
+      clearActiveTurn()
+    })
   } else if (text.includes('WAIT_FOR_INTERRUPT')) {
     const cmdId = `cmd_wait_${turnSeq}`
     const cmdLine = "/bin/zsh -lc 'sleep 30'"
@@ -351,18 +363,6 @@ createInterface({ input: process.stdin }).on('line', line => {
   switch (method) {
     case 'initialize':
       respond(id, { codexHome: process.env.FAKE_CODEX_HOME || null })
-      break
-    case 'config/read':
-      respond(id, {
-        config: {
-          model: 'fake-codex-1',
-          model_reasoning_effort: 'high',
-          service_tier: 'default',
-          sandbox_mode: 'workspace-write',
-          approval_policy: 'never',
-          approvals_reviewer: 'user',
-        },
-      })
       break
     case 'thread/start': {
       const state = loadState()

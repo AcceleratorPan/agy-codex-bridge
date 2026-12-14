@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { listenControl } from '../bin/bridge-io.mjs'
 import { deliver, inbox, take } from '../lib/inbox.mjs'
 import { formatReport, runRequest } from '../lib/policy.mjs'
+import { collect } from './fixtures/relay.mjs'
 import { Turn } from '../lib/runtime.mjs'
 
 const hook = fileURLToPath(new URL('../bin/hook.mjs', import.meta.url))
@@ -27,12 +28,12 @@ function runHook(event) {
 function spawnServer(t, extraEnv = {}) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-audit-'))
   const state = path.join(cwd, 'state.json')
+  fs.symlinkSync(fakeCodex, path.join(cwd, 'codex'))
   const server = spawn(process.execPath, [serverScript], {
     cwd,
     env: {
       ...process.env,
-      AGY_CODEX_PATH: fakeCodex,
-      AGY_CODEX_MODEL: 'plugin-default',
+      PATH: cwd + path.delimiter + process.env.PATH,
       FAKE_CODEX_STATE: state,
       FAKE_CODEX_HOME: cwd,
       ...extraEnv,
@@ -67,10 +68,10 @@ function spawnServer(t, extraEnv = {}) {
       server.stdin.write(JSON.stringify(msg) + '\n')
     },
     rpc,
-    async call(args = {}, meta = _meta) {
-      const res = await rpc('tools/call', { name: 'codex_turn', arguments: args, _meta: meta })
+    call: () => collect(async (name, args) => {
+      const res = await rpc('tools/call', { name, arguments: args, _meta })
       return res.result.content[0].text
-    },
+    }),
     nextResponse: async () => JSON.parse((await output.next()).value),
   }
 }
@@ -80,13 +81,14 @@ test('hook enforces root identity and blocks cross-subagent kill_all or missing 
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const codexArgs = { TypeName: 'codex', Role: 'Audit', Prompt: 'Check code' }
 
-  // Missing both conversationId and rootConversationId must NOT pass undefined === undefined.
-  const missingIds = runHook({
-    hookEventName: 'PreToolUse',
-    lastUserInput: '@codex check auth',
+  runHook({
+    hookEventName: 'PostToolUse',
+    artifactDirectoryPath: path.join(dir, 'main'),
+    rootConversationId: 'main',
     toolCall: { name: 'invoke_subagent', args: codexArgs },
+    result: '{"conversationId":"child-1"}',
   })
-  assert.deepEqual(missingIds.overwrite, { TypeName: 'self' })
+  assert.equal(fs.existsSync(path.join(dir, 'main')), false)
 
   // Register a real Codex child under root 'main'.
   runHook({
@@ -156,36 +158,14 @@ test('hook enforces root identity and blocks cross-subagent kill_all or missing 
   assert.deepEqual(take(mailbox), [{ type: 'stop' }])
 })
 
-test('hook rejects negations/hypotheticals, tolerates malformed events and parses nested JSON results', t => {
+test('hook tolerates malformed events and parses nested JSON results', t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hook-parse-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const codexArgs = { TypeName: 'codex', Role: 'Audit', Prompt: 'Check code' }
 
-  for (const denied of [
-    'Cannot use the Codex subagent here',
-    'Should we use a Codex subagent?',
-    'Could I use a Codex subagent?',
-    'Rather than use a Codex subagent, do it directly',
-    'Instead of delegating to a Codex subagent, inspect locally',
-    'Suppose we use a Codex subagent',
-    '没必要用 Codex 子代理',
-    '没有让 Codex 子代理处理',
-    '假设用 Codex 子代理会怎么样',
-    '要是用 Codex 子代理的话',
-  ]) {
-    const res = runHook({
-      hookEventName: 'PreToolUse',
-      conversationId: 'main',
-      rootConversationId: 'main',
-      lastUserInput: denied,
-      toolCall: { name: 'invoke_subagent', args: codexArgs },
-    })
-    assert.deepEqual(res.overwrite, { TypeName: 'self' }, denied)
-  }
-
   // Malformed / null inputs must not crash hook.mjs.
   assert.deepEqual(runHook('not-json'), {})
-  assert.deepEqual(runHook({ hookEventName: 'PreToolUse', lastUserInput: null, toolCall: null }), {})
+  assert.deepEqual(runHook({ hookEventName: 'PostToolUse', toolCall: null }), {})
 
   // Nested objects, braces in workspace URI, and malformed brace text before real result.
   const nestedResult = [
@@ -203,7 +183,7 @@ test('hook rejects negations/hypotheticals, tolerates malformed events and parse
     artifactDirectoryPath: path.join(dir, 'main'),
     cwd: '/fallback',
     lastUserInput: '@codex name=demo\nReview auth',
-    toolCall: { name: 'invoke_subagent', args: { ...codexArgs, Prompt: '@codex name=other new sandbox=read-only\nReview auth' } },
+    toolCall: { name: 'invoke_subagent', args: { ...codexArgs, Role: '[read-only] Audit', Prompt: '@codex name=other new\nReview auth' } },
     result: nestedResult,
   })
   const mailbox = inbox({
@@ -214,11 +194,9 @@ test('hook rejects negations/hypotheticals, tolerates malformed events and parse
   assert.ok(mailbox)
   const [startEvent] = take(mailbox)
   assert.equal(startEvent.cwd, '/tmp/my{proj}')
-  // User's name=demo must override model's name=other, model's injected `new` must be dropped,
-  // and model's sandbox=read-only tightening must be preserved!
-  const req = runRequest({ prompt: startEvent.prompt, cwd: startEvent.cwd })
-  assert.equal(req.name, 'agy-subagent-demo')
-  assert.equal(req.reuseName, true)
+  const req = runRequest(startEvent)
+  assert.equal(req.name, 'agy-subagent-other')
+  assert.equal(req.reuseName, false)
   assert.equal(req.sandbox, 'read-only')
   assert.equal(req.input, 'Review auth')
 
@@ -278,14 +256,11 @@ test('inbox rejects traversal/relative paths, survives corrupt files and keeps b
   assert.deepEqual(take(path.join(dir, 'nonexistent')), [])
 })
 
-test('policy preserves unknown key=value task text, handles /codex, case-insensitive values and partial usage', () => {
+test('policy preserves unknown key=value task text, handles /codex, session names and partial usage', () => {
   const envTask = runRequest({ prompt: '@codex NODE_ENV=test fails on CI' })
   assert.equal(envTask.input, 'NODE_ENV=test fails on CI')
 
-  const slashTask = runRequest({ prompt: '/codex effort=HIGH fast=ON sandbox=READ-ONLY\nAudit' })
-  assert.equal(slashTask.effort, 'high')
-  assert.equal(slashTask.serviceTier, 'priority')
-  assert.equal(slashTask.sandbox, 'read-only')
+  const slashTask = runRequest({ prompt: '/codex name=review\nAudit' })
   assert.equal(slashTask.input, 'Audit')
 
   assert.equal(runRequest({ prompt: '/codex', cwd: '/p' }).op, 'status')
@@ -331,7 +306,8 @@ test('a mailbox read error terminates the running helper', async t => {
   const env = process.env
   let turn
   try {
-    process.env = { ...env, AGY_CODEX_PATH: fakeCodex, FAKE_CODEX_HOME: cwd, FAKE_CODEX_STATE: path.join(cwd, 'state') }
+    fs.symlinkSync(fakeCodex, path.join(cwd, 'codex'))
+    process.env = { ...env, PATH: cwd + path.delimiter + env.PATH, FAKE_CODEX_HOME: cwd, FAKE_CODEX_STATE: path.join(cwd, 'state') }
     turn = new Turn(cwd)
   } finally {
     process.env = env
@@ -401,11 +377,11 @@ test('runtime ignores late @bridge-answer and does not drop follow-up queued beh
   queue({ type: 'message', text: '@codex status' })
   queue({ type: 'message', text: 'second follow up' })
   const combined = await call()
-  assert.match(combined, /^FINAL[\s\S]*Codex defaults[\s\S]*Input: second follow up/)
+  assert.match(combined, /^FINAL[\s\S]*Codex sessions[\s\S]*Input: second follow up/)
 })
 
 test('MCP server validates malformed RPC params, rejects concurrent poll without killing turn, and handles cancellation', async t => {
-  const { queue, rpc, call, sendRaw, nextResponse, cwd } = spawnServer(t)
+  const { queue, rpc, call, sendRaw, nextResponse, cwd, _meta } = spawnServer(t)
 
   // Protocol endpoints and malformed params: null must not crash the server.
   const init = await rpc('initialize', null)
@@ -438,11 +414,9 @@ test('MCP server validates malformed RPC params, rejects concurrent poll without
 
   // Start a slow turn, verify concurrent call fails without killing active turn, then cancel active turn.
   queue({ type: 'start', prompt: 'WAIT_FOR_INTERRUPT' })
-  sendRaw({ jsonrpc: '2.0', id: 100, method: 'tools/call', params: { name: 'codex_turn', arguments: {}, _meta: {
-    'antigravity.google/artifacts_dir': path.join(cwd, 'child'),
-    'antigravity.google/root_conversation_id': 'root',
-    'antigravity.google/conversation_id': 'child',
-  } } })
+  const start = await rpc('tools/call', { name: 'codex_turn', arguments: {}, _meta })
+  assert.match(start.result.content[0].text, /^MIRROR codex_bash/)
+  sendRaw({ jsonrpc: '2.0', id: 100, method: 'tools/call', params: { name: 'codex_bash', arguments: { command: 'sleep 30' }, _meta } })
   await delay(150)
   sendRaw({ jsonrpc: '2.0', id: 101, method: 'tools/call', params: { name: 'codex_turn', arguments: {}, _meta: {
     'antigravity.google/artifacts_dir': path.join(cwd, 'child'),

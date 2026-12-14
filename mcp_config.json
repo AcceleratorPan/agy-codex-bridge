@@ -1,9 +1,15 @@
 {
   "mcpServers": {
     "bridge": {
+      "timeoutSeconds": 3600,
       "command": "node",
       "args": ["${PLUGIN_ROOT}/bin/server.mjs"],
-      "tools": { "codex_turn": { "eager": true } }
+      "tools": {
+        "codex_turn": { "eager": true },
+        "codex_bash": { "eager": true },
+        "codex_edit": { "eager": true },
+        "codex_write": { "eager": true }
+      }
     }
   }
 }

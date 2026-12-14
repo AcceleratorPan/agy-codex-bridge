@@ -3,9 +3,7 @@
 //
 // Reads one JSON request on stdin and writes JSONL events on stdout:
 //   op "run"    -> ready, thread, turn, (message | command | patch | note | call | question | steered | usage)*, final
-//   op "list"   -> threads   (agy-subagent-* threads of a cwd)
-//   op "config" -> config    (codex's effective config for a cwd)
-//   op "status" -> config and threads over one app-server connection
+//   op "status" -> project threads
 // While a run is in flight, the unix socket named by `controlSocket` takes
 //   POST /steer {text}                     a message from agy for the running turn
 //   POST /tool-result {callId, text, isError}  the answer to a `call` event
@@ -22,7 +20,6 @@ import { createQuestions } from './bridge-questions.mjs'
 import { availableName, SEND_MESSAGE_TOOL } from './bridge-tools.mjs'
 import { VERSION } from './bridge-version.mjs'
 
-const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
 const NOTE_LIMIT = 600
 // thread/list only shows interactive sources unless told otherwise.
 const SOURCE_KINDS = ['cli', 'vscode', 'exec', 'appServer', 'unknown']
@@ -37,11 +34,11 @@ const clip = (text, limit = NOTE_LIMIT) => {
 }
 
 class AppServer {
-  constructor(codexPath, cwd, onRequest) {
+  constructor(cwd, onRequest) {
     this.nextId = 1
     this.pending = new Map()
     this.onRequest = onRequest ?? answerServerRequest
-    this.child = spawn(codexPath, ['app-server'], { cwd, stdio: ['pipe', 'pipe', 'pipe'] })
+    this.child = spawn('codex', ['app-server'], { cwd, stdio: ['pipe', 'pipe', 'pipe'] })
     const pipeError = detail => new Error(`codex app-server ${detail}: ${clip(this.stderr, 400)}`)
     watchChildTransport(this, { pipeError, exitError: (code, signal) => pipeError(`exited (${signal ?? code})`) })
     this.child.stdin.on('error', err => this.failPipe(`stdin write failed (${err.message})`))
@@ -191,13 +188,13 @@ function describeItem(item) {
         changes: (item.changes ?? []).map(c => ({ path: c.path, kind: c.kind?.type ?? 'update', movePath: c.kind?.move_path ?? null, diff: c.diff ?? '' })),
       }
     case 'mcpToolCall':
-      return { type: 'note', text: `Called MCP tool ${item.server}.${item.tool} (${item.status}).` }
+      return { type: 'note', tool: item.type, text: `Called MCP tool ${item.server}.${item.tool} (${item.status}).` }
     case 'webSearch':
-      return { type: 'note', text: `Searched the web: ${clip(item.query, 200)}` }
+      return { type: 'note', tool: item.type, text: `Searched the web: ${clip(item.query, 200)}` }
     case 'collabAgentToolCall':
-      return { type: 'note', text: `Codex subagent ${item.tool}${item.prompt ? `: ${clip(item.prompt, 300)}` : ''}` }
+      return { type: 'note', tool: item.type, text: `Codex subagent ${item.tool}${item.prompt ? `: ${clip(item.prompt, 300)}` : ''}` }
     case 'imageView':
-      return { type: 'note', text: `Viewed image ${item.path}` }
+      return { type: 'note', tool: item.type, text: `Viewed image ${item.path}` }
     case 'contextCompaction':
       return { type: 'note', text: '(codex compacted its context)' }
     default:
@@ -324,12 +321,6 @@ function describePlan(plan) {
   return 'Plan:\n' + plan.map(s => `${mark[s.status] ?? '·'} ${s.step}`).join('\n')
 }
 
-function shiftEffort(effort, step) {
-  const at = EFFORTS.indexOf(effort ?? 'medium')
-  if (at < 0) return effort
-  return EFFORTS[Math.min(EFFORTS.length - 1, Math.max(0, at + step))]
-}
-
 async function* threadPages(server, cwd, searchTerm, limit) {
   let cursor
   do {
@@ -397,20 +388,13 @@ async function nameThread(server, home, threadId, { cwd, name: base, reuseName }
   }, { timeoutMessage: `Timed out waiting for the Codex session name lock at ${lock}` })
 }
 
-// `model` is the caller's own choice; `defaultModel` applies to a new thread only.
-function threadOverrides(req, isNew) {
-  const overrides = {}
-  if (req.controlSocket) overrides.config = { 'features.default_mode_request_user_input': true }
-  const model = req.model ?? (isNew ? req.defaultModel : undefined)
-  if (model) overrides.model = model
-  if (req.serviceTier) overrides.serviceTier = req.serviceTier
-  if (req.sandbox) overrides.sandbox = req.sandbox
-  if (req.approvalPolicy) overrides.approvalPolicy = req.approvalPolicy
-  if (req.approvalsReviewer) overrides.approvalsReviewer = req.approvalsReviewer
-  return overrides
-}
-
 async function openThread(server, req) {
+  const overrides = {
+    model: req.model, serviceTier: req.serviceTier, sandbox: req.sandbox,
+    config: { model_reasoning_effort: req.effort },
+    approvalPolicy: req.approvalPolicy, approvalsReviewer: req.approvalsReviewer,
+  }
+  if (req.controlSocket) overrides.config['features.default_mode_request_user_input'] = true
   const home = path.resolve(req.cwd || process.cwd(), server.codexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex'))
   let thread = req.threadId ? { id: req.threadId } : undefined
   if (!thread && req.name && req.reuseName) thread = await findThreadByName(server, home, req.cwd, req.name)
@@ -419,7 +403,7 @@ async function openThread(server, req) {
       threadId: thread.id,
       cwd: req.cwd,
       excludeTurns: true,
-      ...threadOverrides(req, false),
+      ...overrides,
     })
     return { resumed: true, response: resumed, name: resumed.thread?.name ?? thread.name ?? req.name }
   }
@@ -427,7 +411,7 @@ async function openThread(server, req) {
     cwd: req.cwd,
     developerInstructions: req.developerInstructions || null,
     dynamicTools: req.agyTools ? AGY_TOOLS : null,
-    ...threadOverrides(req, true),
+    ...overrides,
   })
   const name = req.name ? await nameThread(server, home, started.thread.id, req) : undefined
   return { resumed: false, response: started, name }
@@ -559,7 +543,7 @@ async function run(req) {
     }
   }
 
-  const server = new AppServer(req.codexPath || 'codex', req.cwd, async (method, params, id) => {
+  const server = new AppServer(req.cwd, async (method, params, id) => {
     if (method === 'item/tool/requestUserInput' && req.controlSocket && !finished && !interrupting) {
       const items = params.questions
       if (!Array.isArray(items) || !items.length) return answerServerRequest(method)
@@ -758,10 +742,6 @@ async function run(req) {
     const { response } = opened
     threadId = response.thread.id
     if (response.thread.path) tail = new RolloutTail(response.thread.path)
-    const effort =
-      req.effort ??
-      (req.effortStep ? shiftEffort(req.defaultEffort ?? response.reasoningEffort, req.effortStep) : undefined) ??
-      (opened.resumed ? undefined : req.defaultEffort)
     emit({
       type: 'thread',
       threadId,
@@ -769,7 +749,7 @@ async function run(req) {
       resumed: opened.resumed,
       path: response.thread.path ?? null,
       model: response.model,
-      effort: effort ?? response.reasoningEffort ?? null,
+      effort: req.effort,
       serviceTier: response.serviceTier ?? null,
       // `readOnly` -> `read-only`, as settings and agy spell it.
       sandbox: response.sandbox?.type?.replace(/[A-Z]/g, c => `-${c.toLowerCase()}`) ?? null,
@@ -784,7 +764,7 @@ async function run(req) {
     const started = await Promise.race([server.request('turn/start', {
       threadId,
       input: opening.map(text => ({ type: 'text', text, text_elements: [] })),
-      ...(effort ? { effort } : {}),
+      effort: req.effort,
     }), done.then(turn => ({ turn }))])
     openingSteers = 0
     setTurnId(started.turn.id)
@@ -865,30 +845,11 @@ async function list(server, req) {
   }
 }
 
-async function config(server, req) {
-  const read = await server.request('config/read', { cwd: req.cwd })
-  const c = read.config ?? {}
-  return {
-    type: 'config',
-    config: {
-      model: c.model ?? null,
-      effort: c.model_reasoning_effort ?? null,
-      serviceTier: c.service_tier ?? null,
-      sandbox: c.sandbox_mode ?? null,
-      approvalPolicy: c.approval_policy ?? null,
-      approvalsReviewer: c.approvals_reviewer ?? null,
-    },
-  }
-}
-
 async function query(req) {
-  const server = new AppServer(req.codexPath || 'codex', req.cwd)
+  const server = new AppServer(req.cwd)
   try {
     await server.initialize()
-    const reads = []
-    if (req.op !== 'list') reads.push(config(server, req))
-    if (req.op !== 'config') reads.push(list(server, req))
-    for (const event of await Promise.all(reads)) emit(event)
+    emit(await list(server, req))
   } catch (err) {
     emit({ type: 'error', message: err.message })
     process.exitCode = 1
@@ -897,4 +858,4 @@ async function query(req) {
   }
 }
 
-await runOperation({ run, list: query, config: query, status: query })
+await runOperation({ run, status: query })
