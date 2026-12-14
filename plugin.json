@@ -1,0 +1,14 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-codex-bridge",
+  "displayName": "Codex Subagent",
+  "version": "0.1.0",
+  "description": "Delegate explicitly requested subagent tasks to the local Codex CLI from Antigravity.",
+  "author": "AcceleratorPan",
+  "repository": "https://github.com/AcceleratorPan/agy-codex-bridge",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Use a Codex subagent to review my current changes in read-only mode."
+  ],
+  "license": "MIT"
+}

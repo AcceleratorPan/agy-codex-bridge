@@ -1,0 +1,87 @@
+#!/usr/bin/env node
+import { emit as send, readJsonLines } from './bridge-io.mjs'
+import { VERSION } from './bridge-version.mjs'
+import { inbox } from '../lib/inbox.mjs'
+import { Turn } from '../lib/runtime.mjs'
+
+const tool = {
+  name: 'codex_turn',
+  description: 'For the codex relay subagent only. Collect the delegated Codex turn or acknowledge its send_message. Other agents use native delegation.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      callId: { type: 'string', description: 'ID of the send_message just forwarded.' },
+      error: { type: 'string', description: 'Only if forwarding failed, describe the failure.' },
+    },
+    additionalProperties: false,
+  },
+}
+
+const turns = new Map()
+const calls = new Map()
+
+async function collect(id, params) {
+  if (params.name !== tool.name) throw new Error(`Unknown tool: ${params.name}`)
+  const rawArgs = params.arguments
+  if (rawArgs !== undefined && (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs))) {
+    throw new Error('Tool arguments must be an object.')
+  }
+  const dir = inbox(params._meta)
+  if (!dir) throw new Error('No explicit Codex delegation for this conversation.')
+  let turn = turns.get(dir)
+  if (!turn) {
+    turn = new Turn(dir)
+    turns.set(dir, turn)
+  }
+  calls.set(id, turn)
+  try {
+    const text = await turn.poll(rawArgs)
+    if (/^(FINAL|ERROR)\b/.test(text) && turns.get(dir) === turn) turns.delete(dir)
+    return text
+  } finally {
+    calls.delete(id)
+  }
+}
+
+function stop() {
+  for (const turn of turns.values()) turn.stop()
+  process.stdin.destroy()
+}
+process.stdout.on('error', stop)
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, stop)
+readJsonLines(process.stdin, message => {
+  void (async () => {
+    const { id, method } = message
+    const params = message.params && typeof message.params === 'object' && !Array.isArray(message.params) ? message.params : {}
+    if (method === 'notifications/cancelled') calls.get(params.requestId)?.stop()
+    if (id === undefined) return
+    const reply = result => send({ jsonrpc: '2.0', id, result })
+    switch (method) {
+      case 'initialize':
+        return reply({
+          protocolVersion: params.protocolVersion || '2025-11-25',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'agy-codex-bridge', version: VERSION },
+        })
+      case 'ping':
+        return reply({})
+      case 'tools/list':
+        return reply({ tools: [tool] })
+      case 'tools/call': {
+        let text
+        try {
+          text = await collect(id, params)
+        } catch (err) {
+          text = `ERROR ${err.message}`
+        }
+        return reply({ content: [{ type: 'text', text }], isError: /^ERROR\b/.test(text) })
+      }
+      default:
+        send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } })
+    }
+  })().catch(err => {
+    if (message?.id !== undefined) {
+      send({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: err?.message ?? 'Internal error' } })
+    }
+  })
+}).once('close', stop)
