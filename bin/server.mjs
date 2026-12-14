@@ -17,21 +17,11 @@ const turnTool = {
   },
 }
 
-const tools = [turnTool, ...['codex_bash', 'codex_edit', 'codex_write'].map(name => {
-  const field = name === 'codex_bash' ? 'command' : 'file_path'
-  return {
-    name,
-    description: 'Read the pending Codex operation and its result for the subagent trajectory. Only use when requested by MIRROR. Never executes commands or changes files.',
-    annotations: { readOnlyHint: true },
-    inputSchema: { type: 'object', properties: { [field]: { type: 'string' } }, required: [field], additionalProperties: false },
-  }
-})]
-
 const turns = new Map()
 const calls = new Map()
 
 async function collect(id, params) {
-  if (!tools.some(tool => tool.name === params.name)) throw new Error(`Unknown tool: ${params.name}`)
+  if (params.name !== turnTool.name) throw new Error(`Unknown tool: ${params.name}`)
   const rawArgs = params.arguments
   if (rawArgs !== undefined && (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs))) {
     throw new Error('Tool arguments must be an object.')
@@ -40,7 +30,6 @@ async function collect(id, params) {
   if (!dir) throw new Error('No registered Codex delegation for this conversation.')
   let turn = turns.get(dir)
   if (!turn) {
-    if (params.name !== turnTool.name) throw new Error('No active Codex turn.')
     turn = new Turn(dir)
     turns.set(dir, turn)
   }
@@ -53,7 +42,7 @@ async function collect(id, params) {
         jsonrpc: '2.0', method: 'notifications/progress',
         params: { progressToken: token, progress: ++progress, message },
       })
-    }, params.name)
+    })
     if (/^(FINAL|ERROR)\b/.test(text) && turns.get(dir) === turn) turns.delete(dir)
     return text
   } finally {
@@ -84,7 +73,7 @@ readJsonLines(process.stdin, message => {
       case 'ping':
         return reply({})
       case 'tools/list':
-        return reply({ tools })
+        return reply({ tools: [turnTool] })
       case 'tools/call': {
         let text
         try {
@@ -92,7 +81,7 @@ readJsonLines(process.stdin, message => {
         } catch (err) {
           text = `ERROR ${err.message}`
         }
-        return reply({ content: [{ type: 'text', text }], isError: /^(ERROR|FAILED)\b/.test(text) })
+        return reply({ content: [{ type: 'text', text }], isError: /^ERROR\b/.test(text) })
       }
       default:
         send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } })

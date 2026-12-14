@@ -8,7 +8,6 @@ import { createInterface } from 'node:readline'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { collect } from './fixtures/relay.mjs'
 import { deliver } from '../lib/inbox.mjs'
 
 function client(t, scenario) {
@@ -36,8 +35,8 @@ function client(t, scenario) {
     'antigravity.google/conversation_id': 'child',
   }
   let id = 0
-  async function step(name = 'codex_turn', args = {}, onProgress) {
-    const params = { name, arguments: args, _meta }
+  async function call(args = {}, onProgress) {
+    const params = { name: 'codex_turn', arguments: args, _meta }
     if (onProgress) params._meta = { ..._meta, progressToken: 0 }
     server.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params }) + '\n')
     while (true) {
@@ -50,8 +49,7 @@ function client(t, scenario) {
     queue(event) {
       deliver({ artifactDirectoryPath: path.join(cwd, 'root'), rootConversationId: 'root' }, ['child'], { cwd, ...event })
     },
-    step,
-    call: args => collect(step, args),
+    call,
     state,
   }
 }
@@ -84,26 +82,18 @@ test('only registered work runs, steers and resumes with the same sandbox', asyn
   assert.match(await running, /^FINAL Codex interrupted/)
 })
 
-test('a live command is visible before completion and progress reaches the relay during the command', async t => {
-  const { queue, step } = client(t)
+test('MCP notifications and steering do not end the pending call or require a display turn', async t => {
+  const { queue, call } = client(t)
   queue({ type: 'start', prompt: 'SLOW_TURN' })
   const messages = []
-  const first = await step('codex_turn', {}, ({ progressToken, progress, message }) => {
+  const result = await call({}, ({ progressToken, progress, message }) => {
     assert.equal(progressToken, 0)
     assert.equal(progress, messages.push(message))
+    if (message === '$ echo slow-start') queue({ type: 'message', text: 'continue' })
   })
-  assert.deepEqual(messages, ['$ echo slow-start'])
-  assert.equal(first, 'MIRROR codex_bash\n{"command":"echo slow-start"}')
-  const bash = step('codex_bash', { command: 'echo slow-start' })
-  queue({ type: 'message', text: 'continue' })
-  assert.match(await bash, /^RUNNING Bash/)
-  assert.equal(await step(), 'PROGRESS\n[Codex] Ack steer: continue')
-  assert.equal(await step(), 'RUNNING agy → codex: continue')
-  assert.equal(await step(), 'RESULT Bash\n$ echo slow-start\nslow-start\n')
-  const edit = await step()
-  assert.match(edit, /^MIRROR codex_edit\n.*fake-demo\.txt/)
-  assert.match(await step('codex_edit', JSON.parse(edit.split('\n')[1])), /^RESULT Edit[\s\S]*-old\n\+new/)
-  assert.match(await step(), /^FINAL[\s\S]*Steered: continue/)
+  assert.match(result, /^FINAL[\s\S]*Steered: continue/)
+  assert.ok(messages.some(text => text.includes('fake-demo.txt')))
+  assert.doesNotMatch(result, /Ack steer|echo slow-start|fake-demo/)
 })
 
 test('cancelled send_message calls are pruned and a late acknowledgement leaves the turn running', async t => {
@@ -154,33 +144,12 @@ test('a quiet turn waits past 20 seconds and wakes on a message', async t => {
   assert.equal(await pending, 'SEND_MESSAGE progress')
 })
 
-test('a fast turn retains all text between polls, keeping tools separate from parent updates', async t => {
-  const { queue, step } = client(t)
+test('commentary, plans and tools stay in the execution log without extra calls', async t => {
+  const { queue, call } = client(t)
   queue({ type: 'start', prompt: 'TRAJECTORY' })
-  assert.equal(await step(), 'PROGRESS\n[Codex] Checking')
-  await delay(200)
-  assert.equal(await step(), 'RUNNING Called MCP tool demo.lookup (completed).')
-  assert.equal(await step(), 'PROGRESS\n[Codex] Plan:\n→ Review')
-  assert.equal(await step(), 'PROGRESS\n[Codex] ' + '正文'.repeat(600))
-  assert.equal(await step(), 'MIRROR codex_bash\n{"command":"false"}')
-  assert.equal(await step('codex_bash', { command: 'false' }), 'FAILED Exit code 1\n$ false\nfailure')
-  const final = await step()
+  const final = await call()
   assert.match(final, /^FINAL\nDone/)
-  assert.doesNotMatch(final, /正文|Checking|false|lookup/)
-})
-
-test('patch records show writes, each edit hunk, moves and deletions without replaying them', async () => {
-  const { mirrorPatch } = await import('../lib/mirror.mjs')
-  const changes = [
-    { kind: 'add', path: 'new', diff: 'hello\n' },
-    { kind: 'update', path: 'src', diff: '@@ -1 +1 @@\n-a\n+b\n@@ -7,1 +7,2 @@\n x\n+y\n', movePath: 'new name' },
-    { kind: 'delete', path: '-old' },
-  ]
-  const calls = [...mirrorPatch({ changes, status: 'completed' })]
-  assert.deepEqual(calls.map(c => c.tool), ['codex_write', 'codex_edit', 'codex_edit', 'codex_bash', 'codex_bash'])
-  assert.equal(calls[0].text, 'RESULT Write\nnew\nhello\n')
-  assert.equal(calls[1].text, 'RESULT Edit\nsrc\n@@ -1 +1 @@\n-a\n+b\n')
-  assert.equal(calls[3].input.command, 'mv "src" "new name"')
-  assert.equal(calls[4].input.command, 'rm "./-old"')
-  for (const call of mirrorPatch({ changes, status: 'declined' })) assert.match(call.text, /^FAILED codex's patch declined/)
+  assert.doesNotMatch(final, /正文|Checking|false|lookup|Review/)
+  const log = fs.readFileSync(final.match(/^Execution log: (.+)$/m)[1], 'utf8')
+  assert.match(log, /Checking[\s\S]*lookup[\s\S]*Review[\s\S]*正文[\s\S]*failure/)
 })

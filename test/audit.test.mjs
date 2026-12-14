@@ -12,7 +12,6 @@ import { fileURLToPath } from 'node:url'
 import { listenControl } from '../bin/bridge-io.mjs'
 import { deliver, inbox, take } from '../lib/inbox.mjs'
 import { formatReport, runRequest } from '../lib/policy.mjs'
-import { collect } from './fixtures/relay.mjs'
 import { Turn } from '../lib/runtime.mjs'
 
 const hook = fileURLToPath(new URL('../bin/hook.mjs', import.meta.url))
@@ -68,10 +67,10 @@ function spawnServer(t, extraEnv = {}) {
       server.stdin.write(JSON.stringify(msg) + '\n')
     },
     rpc,
-    call: () => collect(async (name, args) => {
-      const res = await rpc('tools/call', { name, arguments: args, _meta })
+    async call() {
+      const res = await rpc('tools/call', { name: 'codex_turn', arguments: {}, _meta })
       return res.result.content[0].text
-    }),
+    },
     nextResponse: async () => JSON.parse((await output.next()).value),
   }
 }
@@ -321,8 +320,8 @@ test('a mailbox read error terminates the running helper', async t => {
   await closed
 })
 
-test('runtime rejects malformed @bridge-answer without steering and recovers on corrected answer', async t => {
-  const { queue, call } = spawnServer(t, { FAKE_CODEX_QUESTIONS: 'answers' })
+test('questions unblock a live command and recover from a malformed @bridge-answer without steering', async t => {
+  const { queue, call } = spawnServer(t, { FAKE_CODEX_QUESTIONS: 'answers', FAKE_CODEX_LIVE_QUESTION: '1' })
   queue({ type: 'start', prompt: 'ask' })
   const q1 = await call()
   assert.match(q1, /^QUESTION /)
@@ -387,7 +386,7 @@ test('MCP server validates malformed RPC params, rejects concurrent poll without
   const init = await rpc('initialize', null)
   assert.equal(init.result.serverInfo.name, 'agy-codex-bridge')
   assert.deepEqual((await rpc('ping', null)).result, {})
-  assert.equal((await rpc('tools/list', null)).result.tools[0].name, 'codex_turn')
+  assert.deepEqual((await rpc('tools/list', null)).result.tools.map(t => t.name), ['codex_turn'])
   assert.equal((await rpc('unknown/method', null)).error.code, -32601)
 
   // Invalid arguments (null / array) must error cleanly without spawning a turn.
@@ -414,15 +413,10 @@ test('MCP server validates malformed RPC params, rejects concurrent poll without
 
   // Start a slow turn, verify concurrent call fails without killing active turn, then cancel active turn.
   queue({ type: 'start', prompt: 'WAIT_FOR_INTERRUPT' })
-  const start = await rpc('tools/call', { name: 'codex_turn', arguments: {}, _meta })
-  assert.match(start.result.content[0].text, /^MIRROR codex_bash/)
-  sendRaw({ jsonrpc: '2.0', id: 100, method: 'tools/call', params: { name: 'codex_bash', arguments: { command: 'sleep 30' }, _meta } })
+  const params = { name: 'codex_turn', arguments: {}, _meta }
+  sendRaw({ jsonrpc: '2.0', id: 100, method: 'tools/call', params })
   await delay(150)
-  sendRaw({ jsonrpc: '2.0', id: 101, method: 'tools/call', params: { name: 'codex_turn', arguments: {}, _meta: {
-    'antigravity.google/artifacts_dir': path.join(cwd, 'child'),
-    'antigravity.google/root_conversation_id': 'root',
-    'antigravity.google/conversation_id': 'child',
-  } } })
+  sendRaw({ jsonrpc: '2.0', id: 101, method: 'tools/call', params })
   const concurrent = await nextResponse()
   assert.equal(concurrent.id, 101)
   assert.match(concurrent.result.content[0].text, /^ERROR A codex_turn call is already pending\./)

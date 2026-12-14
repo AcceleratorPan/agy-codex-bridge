@@ -7,7 +7,7 @@ export function availableName(base, taken) {
 export const SEND_MESSAGE_TOOL = {
   name: 'send_message',
   description:
-    'Message your lead agy ("main", default) or another agent by name or ID. Use it for progress, blockers or questions. Replies arrive in this conversation. Give your full report in your final reply.',
+    'Message your lead agy ("main", default) or another agent by name or ID. Use it for coordination, blockers or questions. Skip routine progress updates. Replies arrive in this conversation. Give your full report in your final reply.',
   inputSchema: {
     type: 'object',
     properties: {
